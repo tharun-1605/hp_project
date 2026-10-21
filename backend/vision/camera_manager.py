@@ -9,8 +9,8 @@ from backend.utils.logger import get_logger
 logger = get_logger("CameraManager")
 
 class CameraManager:
-    """Manages video capture hardware, frame rates, resizing, and synthetic fallback."""
-    def __init__(self, device: Union[int, str] = 0, width: int = 640, height: int = 480, target_fps: int = 15):
+    """Manages video stream from phone camera, with hardware and simulation fallback."""
+    def __init__(self, device: Union[int, str] = "phone", width: int = 640, height: int = 480, target_fps: int = 15):
         self.device = device
         self.width = width
         self.height = height
@@ -25,64 +25,82 @@ class CameraManager:
         self.latest_external_time: float = 0.0
 
     def start(self) -> bool:
-        """Initialize camera device or fallback to synthetic simulation."""
-        logger.info(f"Opening camera device: {self.device}")
+        """Initialize camera in phone-only mode or fallback if specifically configured."""
+        dev_str = str(self.device).lower()
+        if dev_str in ["phone", "mobile", "external"]:
+            logger.info("Initializing CameraManager in PHONE CAMERA MODE (no webcam needed).")
+            self.cap = None
+            self.is_running = True
+            return True
+
+        logger.info(f"Opening hardware camera device: {self.device}")
         try:
-            self.cap = cv2.VideoCapture(self.device)
+            self.cap = cv2.VideoCapture(int(self.device) if str(self.device).isdigit() else self.device)
             if self.cap and self.cap.isOpened():
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
                 self.is_running = True
-                logger.info("Camera opened successfully.")
+                logger.info("Hardware camera opened successfully.")
                 return True
         except Exception as e:
-            logger.warning(f"Failed to open hardware camera: {e}")
+            logger.warning(f"Failed to open hardware camera ({e}). Using phone camera mode.")
 
-        logger.info("Falling back to synthetic camera frame generator.")
-        self.use_simulation = True
+        self.cap = None
         self.is_running = True
         return True
 
-    def push_external_frame(self, frame_b64: str) -> bool:
-        """Receive base64 JPEG frame from external mobile device back camera."""
+    def push_external_bytes(self, img_bytes: bytes) -> bool:
+        """Receive raw JPEG binary bytes directly from mobile phone camera WebSocket."""
         try:
-            import base64
-            img_bytes = base64.b64decode(frame_b64)
+            if not img_bytes or len(img_bytes) < 100:
+                return False
             nparr = np.frombuffer(img_bytes, np.uint8)
             frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if frame is not None:
                 if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                    frame = cv2.resize(frame, (self.width, self.height))
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
                 self.latest_external_frame = frame
                 self.latest_external_time = time.time()
                 return True
         except Exception as e:
-            logger.error(f"Error processing external frame: {e}")
+            logger.error(f"Error processing external camera bytes: {e}")
         return False
 
+    def push_external_frame(self, frame_b64: str) -> bool:
+        """Receive base64 JPEG frame from external mobile device."""
+        try:
+            import base64
+            img_bytes = base64.b64decode(frame_b64)
+            return self.push_external_bytes(img_bytes)
+        except Exception as e:
+            logger.error(f"Error processing external base64 frame: {e}")
+        return False
+
+    def has_active_phone_feed(self) -> bool:
+        """Check if phone camera stream is actively transmitting frames."""
+        return self.latest_external_frame is not None and (time.time() - self.latest_external_time) < 3.5
+
     def read_frame(self) -> Tuple[bool, np.ndarray]:
-        """Read and resize a single frame from phone camera, laptop camera, or synthetic generator."""
+        """Read a single frame from phone camera stream, or return waiting screen."""
         if not self.is_running:
             return False, self._create_blank_frame()
 
-        # Prioritize recent external phone camera frame (< 2.5s old)
-        if self.latest_external_frame is not None and (time.time() - self.latest_external_time) < 2.5:
+        # 1. Prioritize active phone camera frame (< 3.5s old)
+        if self.has_active_phone_feed():
             self._update_fps()
             return True, self.latest_external_frame.copy()
 
-        if self.use_simulation or not self.cap or not self.cap.isOpened():
-            frame = self._generate_synthetic_frame()
-            self._update_fps()
-            return True, frame
+        # 2. If hardware webcam was explicitly configured and opened
+        if self.cap and self.cap.isOpened():
+            ret, frame = self.cap.read()
+            if ret and frame is not None:
+                if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                    frame = cv2.resize(frame, (self.width, self.height))
+                self._update_fps()
+                return True, frame
 
-        ret, frame = self.cap.read()
-        if not ret:
-            logger.warning("Camera read error. Returning synthetic frame.")
-            return True, self._generate_synthetic_frame()
-
-        if frame.shape[1] != self.width or frame.shape[0] != self.height:
-            frame = cv2.resize(frame, (self.width, self.height))
-
+        # 3. Default: Display waiting screen for phone camera stream
+        frame = self._generate_waiting_frame()
         self._update_fps()
         return True, frame
 
@@ -94,31 +112,38 @@ class CameraManager:
             self.frame_count = 0
             self.start_time = time.time()
 
-    def _generate_synthetic_frame(self) -> np.ndarray:
-        """Generate a simulated camera frame for indoor/outdoor testing."""
+    def _generate_waiting_frame(self) -> np.ndarray:
+        """Generate high-contrast informative waiting screen when phone camera is connecting."""
         img = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        # Background gradient (road / sidewalk)
-        img[0:int(self.height*0.5), :] = [200, 180, 150] # Sky/buildings
-        img[int(self.height*0.5):, :] = [80, 80, 80]     # Asphalt / path
+        # Dark modern background with subtle grid lines
+        img[:] = [18, 18, 22]
 
-        # Draw sidewalk lines
-        cv2.line(img, (int(self.width*0.2), self.height), (int(self.width*0.45), int(self.height*0.5)), (255, 255, 255), 2)
-        cv2.line(img, (int(self.width*0.8), self.height), (int(self.width*0.55), int(self.height*0.5)), (255, 255, 255), 2)
+        # Draw tech border
+        cv2.rectangle(img, (10, 10), (self.width - 10, self.height - 10), (0, 215, 255), 2)
 
-        # Dynamic simulated person moving
+        # Pulse indicator dot
         t = time.time()
-        pos_x = int((self.width / 2) + math.sin(t * 0.8) * 150)
-        scale = 0.8 + 0.2 * math.cos(t * 0.5)
+        pulse = int(128 + 127 * math.sin(t * 3.0))
+        cv2.circle(img, (40, 45), 10, (0, pulse, 255), -1)
 
-        # Draw a simulated obstacle bounding region
-        color = (0, 165, 255) # Orange
-        pt1 = (int(pos_x - 30 * scale), int(self.height * 0.6))
-        pt2 = (int(pos_x + 30 * scale), int(self.height * 0.95))
-        cv2.rectangle(img, pt1, pt2, color, 2)
-        cv2.putText(img, "Simulated Pedestrian", (pt1[0], pt1[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+        cv2.putText(img, "PHONE CAMERA MODE ACTIVE", (60, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+        cv2.putText(img, "VisionNav Offline AI Assistant", (40, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
 
-        # Timestamp overlay
-        cv2.putText(img, f"FPS: {self.current_fps} | Mode: Sim", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        cv2.line(img, (40, 130), (self.width - 40, 130), (80, 80, 90), 1)
+
+        cv2.putText(img, "Status: Awaiting live phone camera feed...", (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        cv2.putText(img, "Open VisionNav mobile app on your phone", (40, 225), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
+        cv2.putText(img, "Phone rear camera streams directly via WebSocket", (40, 260), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
+
+        # Draw corridor guidelines for calibration
+        left_x = int(self.width * 0.33)
+        right_x = int(self.width * 0.67)
+        cv2.line(img, (left_x, 320), (left_x, self.height - 30), (100, 100, 100), 1)
+        cv2.line(img, (right_x, 320), (right_x, self.height - 30), (100, 100, 100), 1)
+        cv2.putText(img, "LEFT", (int(self.width * 0.12), self.height - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 120, 120), 1)
+        cv2.putText(img, "CENTER", (int(self.width * 0.44), self.height - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 120, 120), 1)
+        cv2.putText(img, "RIGHT", (int(self.width * 0.78), self.height - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 120, 120), 1)
+
         return img
 
     def _create_blank_frame(self) -> np.ndarray:
@@ -130,4 +155,6 @@ class CameraManager:
         if self.cap:
             self.cap.release()
             self.cap = None
-        logger.info("Camera stopped.")
+        self.latest_external_frame = None
+        logger.info("CameraManager stopped.")
+

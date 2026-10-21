@@ -17,7 +17,7 @@ TARGET_CLASSES = {
 
 class ObjectDetector:
     """YOLO Object Detector with modular fallback mechanisms."""
-    def __init__(self, model_path: str = "backend/models/yolov8n.pt", confidence: float = 0.45, device: str = "cpu"):
+    def __init__(self, model_path: str = "backend/models/yolov8n.pt", confidence: float = 0.35, device: str = "cpu"):
         self.model_path = model_path
         self.confidence = confidence
         self.device = device
@@ -26,32 +26,33 @@ class ObjectDetector:
         self._init_model()
 
     def _init_model(self):
-        """Initialize Ultralytics WOTR YOLO and optional COCO model."""
+        """Initialize Ultralytics YOLOv8 full 80-class COCO model for accurate object detection."""
         try:
             from ultralytics import YOLO
-            wotr_path = "backend/models/wotr_yolov8.pt"
-            coco_path = "yolov8n.pt"
+            
+            # Search order for full pre-trained YOLO model
+            candidates = [
+                self.model_path,
+                "backend/models/yolov8n.pt",
+                "yolov8n.pt",
+            ]
+            loaded_path = None
+            for cand in candidates:
+                if cand and os.path.exists(cand):
+                    loaded_path = cand
+                    break
 
-            if os.path.exists(wotr_path):
-                logger.info(f"Loading primary WOTR YOLO model: {wotr_path}")
-                self.model = YOLO(wotr_path)
-            elif os.path.exists(self.model_path):
-                logger.info(f"Loading YOLO model: {self.model_path}")
-                self.model = YOLO(self.model_path)
+            if loaded_path:
+                logger.info(f"Loading YOLO detection model from: {loaded_path}")
+                self.model = YOLO(loaded_path)
             else:
-                logger.info("Loading default YOLO model: yolov8n.pt")
+                logger.info("Downloading official pre-trained YOLOv8n model...")
                 self.model = YOLO("yolov8n.pt")
 
-            if os.path.exists(coco_path) and self.model_path != coco_path:
-                logger.info("Loading secondary COCO YOLO model for indoor object detection...")
-                self.coco_model = YOLO(coco_path)
-            else:
-                self.coco_model = None
-
-            logger.info("YOLO object detector initialized successfully.")
+            logger.info(f"YOLO detector online with {len(self.model.names)} supported classes.")
             return
         except Exception as e:
-            logger.warning(f"Could not load Ultralytics YOLO model directly ({e}). Switching to simulation detector.")
+            logger.warning(f"Could not load Ultralytics YOLO model ({e}). Switching to simulation detector.")
             self.is_simulated = True
 
     def detect(self, frame: np.ndarray) -> List[Dict[str, Any]]:
@@ -64,9 +65,9 @@ class ObjectDetector:
 
         try:
             detections = []
-            # Run primary WOTR model
-            results_primary = self.model(frame, conf=self.confidence, verbose=False)
-            for result in results_primary:
+            # Single-pass YOLO inference with optimized confidence
+            results = self.model(frame, conf=self.confidence, verbose=False)
+            for result in results:
                 for box in result.boxes:
                     cls_id = int(box.cls[0].item())
                     class_name = result.names.get(cls_id, f"class_{cls_id}")
@@ -83,37 +84,6 @@ class ObjectDetector:
                         "width": x2 - x1,
                         "height": y2 - y1
                     })
-
-            # Run secondary COCO model if available for indoor objects not in primary
-            if self.coco_model is not None:
-                results_secondary = self.coco_model(frame, conf=self.confidence, verbose=False)
-                for result in results_secondary:
-                    for box in result.boxes:
-                        cls_id = int(box.cls[0].item())
-                        class_name = result.names.get(cls_id, f"class_{cls_id}")
-                        conf = float(box.conf[0].item())
-                        xyxy = box.xyxy[0].tolist()
-                        x1, y1, x2, y2 = [int(v) for v in xyxy]
-                        cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-
-                        # Avoid duplicate overlaps
-                        is_duplicate = False
-                        for existing in detections:
-                            ex_bbox = existing["bbox"]
-                            # IoU threshold check
-                            if abs(cx - existing["center"][0]) < 30 and abs(cy - existing["center"][1]) < 30:
-                                is_duplicate = True
-                                break
-
-                        if not is_duplicate:
-                            detections.append({
-                                "class": class_name,
-                                "confidence": round(conf, 2),
-                                "bbox": [x1, y1, x2, y2],
-                                "center": [cx, cy],
-                                "width": x2 - x1,
-                                "height": y2 - y1
-                            })
 
             return detections
         except Exception as e:

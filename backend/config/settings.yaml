@@ -5,15 +5,15 @@ app:
   default_mode: "simulation" # Options: simulation, camera_test, full_navigation
 
 camera:
-  device: 0
+  device: "phone"
   width: 640
   height: 480
   target_fps: 15
   frame_skip: 1
 
 detection:
-  model_path: "backend/models/wotr_yolov8.pt"
-  confidence: 0.25
+  model_path: "backend/models/yolov8n.pt"
+  confidence: 0.35
   device: "cpu"
   classes:
     - person

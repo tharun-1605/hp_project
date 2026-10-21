@@ -47,6 +47,7 @@ class GPSManager:
         self.accuracy = accuracy
         self.speed = speed
         self.bearing = bearing
+        self.is_mock = False
         self.last_update_time = time.time()
 
     def set_simulation_route(self, waypoints: List[Tuple[float, float]]):
@@ -63,7 +64,7 @@ class GPSManager:
 
     def step_simulation(self, delta_time: float = 1.0) -> Dict[str, Any]:
         """Advance simulated GPS location along loaded route polyline."""
-        if not self._sim_waypoints or len(self._sim_waypoints) < 2:
+        if not self.is_mock or not self._sim_waypoints or len(self._sim_waypoints) < 2:
             return self.get_location()
 
         if self._sim_step_index >= len(self._sim_waypoints) - 1:

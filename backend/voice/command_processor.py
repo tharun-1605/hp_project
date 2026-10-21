@@ -1,5 +1,7 @@
 """Voice Command NLU Processor for parsing spoken text into structured intents."""
 import re
+import os
+import json
 from typing import Dict, Any
 from backend.utils.logger import get_logger
 
@@ -7,11 +9,53 @@ logger = get_logger("CommandProcessor")
 
 class CommandProcessor:
     """Parses spoken text queries into structured command intents."""
+    def __init__(self):
+        self.gemini_model = None
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if api_key:
+            try:
+                import google.generativeai as genai
+                genai.configure(api_key=api_key)
+                self.gemini_model = genai.GenerativeModel('gemini-1.5-flash')
+                logger.info("Gemini NLP initialized for multilingual support.")
+            except Exception as e:
+                logger.warning(f"Failed to initialize Gemini API: {e}")
 
     def parse_command(self, text: str) -> Dict[str, Any]:
         """Convert natural text into intent dictionary."""
         if not text:
             return {"intent": "unknown", "raw_text": ""}
+
+        if self.gemini_model:
+            try:
+                prompt = f"""
+                You are an NLP processor for a navigation app for visually impaired users.
+                The user can speak in any language (e.g., Tamil, English, etc).
+                Extract the intent from the following user utterance: "{text}"
+                
+                Possible intents:
+                - navigate: When the user wants to go to a destination. Also extract "destination".
+                - start_navigation: When the user wants to start/begin.
+                - stop_navigation: When the user wants to stop/cancel/end.
+                - pause_navigation: When the user wants to pause.
+                - resume_navigation: When the user wants to resume.
+                - query_location: When the user asks where they are.
+                - repeat_instruction: When the user asks to repeat.
+                - query_ahead: When the user asks what's in front of them.
+                - query_distance: When the user asks how far to destination.
+                - unknown: For anything else.
+
+                Return ONLY a JSON object in this format: {{"intent": "intent_name", "destination": "destination_name_in_english"}}
+                Make sure the destination is translated to English if provided in another language. Do not output anything else besides the JSON object.
+                """
+                response = self.gemini_model.generate_content(prompt)
+                res_text = response.text.strip().removeprefix('```json').removesuffix('```').strip()
+                intent_data = json.loads(res_text)
+                intent_data["raw_text"] = text
+                logger.info(f"Gemini parsed intent: {intent_data}")
+                return intent_data
+            except Exception as e:
+                logger.error(f"Gemini parsing failed: {e}. Falling back to regex.")
 
         clean = text.strip().lower()
 

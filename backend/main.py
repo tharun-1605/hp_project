@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Body
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse
@@ -121,13 +121,33 @@ class FrameUploadRequest(BaseModel):
 # --- REST API Endpoints ---
 
 @app.post("/api/camera/frame")
-def upload_camera_frame(req: FrameUploadRequest):
-    success = camera_mgr.push_external_frame(req.frame_b64)
+async def upload_camera_frame(request: Request):
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        frame_b64 = body.get("frame_b64", "")
+        success = camera_mgr.push_external_frame(frame_b64)
+    else:
+        raw_bytes = await request.body()
+        success = camera_mgr.push_external_bytes(raw_bytes)
     if success:
         return {"status": "success", "source": "phone_camera"}
     raise HTTPException(status_code=400, detail="Failed to process camera frame.")
 
-from fastapi import Request
+@app.websocket("/ws/camera")
+async def websocket_camera_stream(websocket: WebSocket):
+    await websocket.accept()
+    logger.info("Direct mobile phone camera WebSocket stream connected.")
+    try:
+        while True:
+            data = await websocket.receive_bytes()
+            if data:
+                camera_mgr.push_external_bytes(data)
+    except WebSocketDisconnect:
+        logger.info("Mobile camera stream disconnected.")
+    except Exception as e:
+        logger.error(f"Mobile camera WebSocket error: {e}")
+
 
 @app.get("/api/discover")
 def discover(request: Request):
@@ -153,9 +173,33 @@ def get_status():
         "voice_enabled": voice_mgr.enabled
     }
 
+class LocationUpdateRequest(BaseModel):
+    latitude: float
+    longitude: float
+    accuracy_m: Optional[float] = 3.0
+    speed_mps: Optional[float] = 0.0
+    bearing: Optional[float] = None
+
 @app.get("/api/location")
 def get_location():
     return gps_mgr.get_location()
+
+@app.post("/api/location")
+def update_location(req: LocationUpdateRequest):
+    """Receive live physical GPS coordinates from mobile phone or web browser."""
+    gps_mgr.update_location(
+        lat=req.latitude,
+        lon=req.longitude,
+        accuracy=req.accuracy_m or 3.0,
+        speed=req.speed_mps or 0.0,
+        bearing=req.bearing
+    )
+    route_status = route_tracker.update_position(req.latitude, req.longitude)
+    return {
+        "status": "success",
+        "gps": gps_mgr.get_location(),
+        "route_status": route_status
+    }
 
 @app.post("/api/mode")
 def set_mode(mode: str = Body(..., embed=True)):
@@ -291,10 +335,12 @@ async def websocket_telemetry(websocket: WebSocket):
             curr_gps = gps_mgr.get_location()
             route_status = route_tracker.update_position(curr_gps["latitude"], curr_gps["longitude"])
 
-            # Camera & Vision processing with WOTR + COCO YOLO models
+            # Camera & Vision processing with YOLO
             _, frame = camera_mgr.read_frame()
             h, w, _ = frame.shape
-            detections = detector.detect(frame)
+            
+            # Run YOLO inference asynchronously in thread pool to prevent event loop lag
+            detections = await asyncio.to_thread(detector.detect, frame)
 
             enriched_detections = distance_estimator.enrich_detections_with_distance(detections, h)
             tracked_detections = temporal_tracker.update(enriched_detections)
@@ -309,10 +355,9 @@ async def websocket_telemetry(websocket: WebSocket):
                 decision_engine.last_spoken_instruction = decision["instruction"]
                 voice_mgr.speak(decision["instruction"], priority=decision.get("priority", "MEDIUM"))
 
-            # Draw bounding boxes & corridors on visual frame for web/mobile UI
+            # Draw bounding boxes & corridors on visual frame for web/mobile UI (crisp 640x480 at quality 75)
             annotated_frame = _annotate_frame(frame, enriched_detections, safe_path_analysis, risk_analysis)
-            small_frame = cv2.resize(annotated_frame, (320, 240))
-            _, buffer = cv2.imencode(".jpg", small_frame, [cv2.IMWRITE_JPEG_QUALITY, 30])
+            _, buffer = cv2.imencode(".jpg", annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
             frame_b64 = base64.b64encode(buffer).decode("utf-8")
 
             telemetry_packet = {
